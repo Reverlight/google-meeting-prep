@@ -69,7 +69,31 @@ def save_credentials(creds: Credentials) -> None:
     TOKEN_FILE.write_text(creds.to_json())
 
 
-def authenticate(setup_mode: bool = False) -> Credentials:
+def build_flow() -> "InstalledAppFlow":
+    """Build OAuth flow from credentials file or env vars."""
+    if CREDS_FILE.exists():
+        flow = InstalledAppFlow.from_client_secrets_file(str(CREDS_FILE), SCOPES)
+    else:
+        env_creds = get_credentials_from_env()
+        if not env_creds:
+            print(json.dumps({
+                "error": "no_credentials",
+                "message": (
+                    "No Google credentials found. Either:\n"
+                    "  1. Place credentials.json in the skill directory, OR\n"
+                    "  2. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in openclaw.json\n\n"
+                    "Get credentials at: https://console.cloud.google.com/apis/credentials"
+                )
+            }))
+            sys.exit(1)
+        flow = InstalledAppFlow.from_client_config(env_creds, SCOPES)
+
+    # Use OOB redirect so user gets a code to paste back — no local server needed
+    flow.redirect_uri = "urn:ietf:wg:oauth:2.0:oob"
+    return flow
+
+
+def authenticate(setup_mode: bool = False, auth_code: str = "") -> Credentials:
     """Return valid credentials, refreshing or re-authorizing as needed."""
     creds = load_credentials()
 
@@ -84,41 +108,45 @@ def authenticate(setup_mode: bool = False) -> Credentials:
         except Exception:
             pass  # fall through to re-auth
 
-    # Need fresh auth
-    if not setup_mode and not creds:
-        print(json.dumps({
-            "error": "not_authenticated",
-            "message": (
-                "Not authenticated with Google Calendar.\n"
-                "Run setup first:\n"
-                "  python3 fetch_calendar.py --setup"
-            )
-        }))
-        sys.exit(1)
+    VERIFIER_FILE = TOKEN_FILE.parent / "code_verifier.txt"
 
-    # Try credentials.json file first, then fall back to env vars
-    if CREDS_FILE.exists():
-        flow = InstalledAppFlow.from_client_secrets_file(str(CREDS_FILE), SCOPES)
-    else:
-        env_creds = get_credentials_from_env()
-        if not env_creds:
-            print(json.dumps({
-                "error": "no_credentials",
-                "message": (
-                    "No Google credentials found.\n"
-                    "Either:\n"
-                    "  1. Place credentials.json in the skill directory, OR\n"
-                    "  2. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in openclaw.json\n\n"
-                    "Get credentials at: https://console.cloud.google.com/apis/credentials\n"
-                    "Enable the Google Calendar API first."
-                )
-            }))
-            sys.exit(1)
-        flow = InstalledAppFlow.from_client_config(env_creds, SCOPES)
+    # If an auth code was passed in, exchange it for a token
+    if auth_code:
+        flow = build_flow()
+        code_verifier = VERIFIER_FILE.read_text().strip() if VERIFIER_FILE.exists() else None
+        flow.fetch_token(code=auth_code, code_verifier=code_verifier)
+        if VERIFIER_FILE.exists():
+            VERIFIER_FILE.unlink()
+        save_credentials(flow.credentials)
+        print(json.dumps({"status": "authenticated", "message": "✅ Google Calendar authenticated successfully!"}))
+        sys.exit(0)
 
-    creds = flow.run_local_server(port=0)
-    save_credentials(creds)
-    return creds
+    # Not authenticated — generate auth URL with PKCE
+    import secrets as _secrets
+    import hashlib, base64
+    code_verifier = _secrets.token_urlsafe(64)
+    code_challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(code_verifier.encode()).digest()
+    ).rstrip(b"=").decode()
+    VERIFIER_FILE.write_text(code_verifier)
+
+    flow = build_flow()
+    auth_url, _ = flow.authorization_url(
+        prompt="consent",
+        access_type="offline",
+        code_challenge=code_challenge,
+        code_challenge_method="S256",
+    )
+    print(json.dumps({
+        "error": "not_authenticated",
+        "auth_url": auth_url,
+        "message": (
+            f"👉 Open this URL in your browser:\n{auth_url}\n\n"
+            "After approving, Google will show you a code.\n"
+            "Paste it back and I will complete authentication."
+        )
+    }))
+    sys.exit(1)
 
 
 def fetch_events(target_date: datetime.date) -> list[dict]:
@@ -181,16 +209,18 @@ def fetch_events(target_date: datetime.date) -> list[dict]:
 
 def main():
     parser = argparse.ArgumentParser(description="Fetch Google Calendar events for meeting prep")
-    parser.add_argument("--setup", action="store_true", help="Run OAuth setup flow")
+    parser.add_argument("--setup", action="store_true", help="Print Google OAuth URL (no browser needed)")
+    parser.add_argument("--auth-code", type=str, default="", help="Exchange auth code for token after OAuth")
     parser.add_argument("--days", type=int, default=1, help="Days from today to look ahead (default: 1 = tomorrow)")
     parser.add_argument("--date", type=str, default="", help="Specific date to fetch (YYYY-MM-DD)")
     args = parser.parse_args()
 
     if args.setup:
-        print("Starting Google Calendar OAuth setup...")
         authenticate(setup_mode=True)
-        print("✅ Authentication successful! Token saved.")
-        print("You can now run the skill normally.")
+        return
+
+    if args.auth_code:
+        authenticate(auth_code=args.auth_code)
         return
 
     # Determine target date
